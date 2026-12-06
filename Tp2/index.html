@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TSP: Brute force vs Held-Karp</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 20px auto; padding: 0 12px; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  canvas { border: 1px solid #888; border-radius: 8px; max-width: 100%; }
+  table { border-collapse: collapse; margin-top: 12px; }
+  th, td { border: 1px solid #888; padding: 4px 12px; text-align: right; }
+  button { padding: 6px 16px; font-size: 1rem; cursor: pointer; }
+  #status { min-height: 1.4em; }
+</style>
+</head>
+<body>
+<h2>Traveling Salesman: Brute force vs Held-Karp</h2>
+
+<div class="row">
+  <label>Cities n: <input id="n" type="number" min="3" max="18" value="6" style="width:70px"></label>
+  <label>Seed: <input id="seed" type="number" value="42" style="width:70px"></label>
+  <button id="run" disabled>Run</button>
+</div>
+<div>
+  <label><input type="checkbox" id="custom"> Use my own matrix</label><br>
+  <textarea id="mat" rows="7" cols="40" style="display:none; margin-top:6px"
+    placeholder="One row per line, values separated by spaces:&#10;0 77 5 50&#10;77 0 60 46&#10;5 60 0 10&#10;50 46 10 0"></textarea>
+</div>
+<div id="status">Loading WebAssembly...</div>
+
+<canvas id="cv" width="520" height="520"></canvas>
+
+<h3>Results</h3>
+<table id="tbl">
+  <thead><tr><th>n</th><th>Brute cost</th><th>Brute time (ms)</th><th>Held-Karp cost</th><th>Held-Karp time (ms)</th></tr></thead>
+  <tbody></tbody>
+</table>
+
+<script src="tsp.js"></script>
+<script>
+const BRUTE_LIMIT = 12;           // above this, brute force would freeze the page
+const $ = id => document.getElementById(id);
+let gen, solveBrute, solveDp, getPath, getDist,setDist;
+
+Module.onRuntimeInitialized = () => {
+  gen        = Module.cwrap('gen', null, ['number', 'number']);
+  solveBrute = Module.cwrap('solve_brute', 'number', ['number']);
+  solveDp    = Module.cwrap('solve_dp', 'number', ['number']);
+  getPath    = Module.cwrap('get_path', 'number', ['number']);
+  getDist    = Module.cwrap('get_dist', 'number', ['number', 'number']);
+  setDist = Module.cwrap('set_dist', null, ['number', 'number', 'number']);
+  
+  $('run').disabled = false;
+  $('status').textContent = 'Ready.';
+};
+
+
+$('run').onclick = () => {
+  $('status').textContent = 'Computing...';
+  setTimeout(runTest, 30);            // lets the browser show the message first
+};
+$('custom').onchange = () => {
+  $('mat').style.display = $('custom').checked ? 'block' : 'none';
+};
+function checkMatrix(rows) {
+  const n = rows.length;
+  if (n < 3 || n > 18) return 'The matrix must have between 3 and 18 rows.';
+  for (let i = 0; i < n; i++) {
+    if (rows[i].length !== n) return 'Row ' + (i + 1) + ' must have exactly ' + n + ' values.';
+    for (let j = 0; j < n; j++) {
+      const v = rows[i][j];
+      if (!Number.isInteger(v) || v < 0) return 'Row ' + (i + 1) + ': values must be non-negative integers.';
+      if (i === j && v !== 0) return 'The diagonal must be 0 (row ' + (i + 1) + ').';
+      if (j < i && v !== rows[j][i]) return 'The matrix must be symmetric (d[' + i + '][' + j + '] differs from d[' + j + '][' + i + '].';
+    }
+  }
+  return null;
+}
+function runTest() {
+   let n;
+  if ($('custom').checked) {
+    const rows = $('mat').value.trim().split(/\n+/)
+      .map(r => r.trim().split(/[\s,;]+/).map(Number));
+    const err = checkMatrix(rows);
+    if (err) { $('status').textContent = err; return; }
+    n = rows.length;
+    $('n').value = n;
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < n; j++) setDist(i, j, rows[i][j]);
+  } else {
+    n = +$('n').value;
+    const seed = +$('seed').value;
+  if (n < 3 || n > 18) { $('status').textContent = 'n must be between 3 and 18'; return; }
+  gen(n, seed);
+  }
+  let rb = null, tb = null, path = null;
+  if (n <= BRUTE_LIMIT) {
+    const t = performance.now();
+    rb = solveBrute(n);
+    tb = performance.now() - t;
+    path = Array.from({ length: n }, (_, i) => getPath(i));
+  }
+  const t2 = performance.now();
+  const rd = solveDp(n);
+  const td = performance.now() - t2;
+
+  draw(n, path);
+
+  const row = $('tbl').tBodies[0].insertRow(0);
+  [n,
+   rb === null ? 'skipped' : rb,
+   tb === null ? '-' : tb.toFixed(2),
+   rd,
+   td.toFixed(2)].forEach(v => row.insertCell().textContent = v);
+
+  let msg = rb === null ? 'Brute force skipped (n > ' + BRUTE_LIMIT + '). Held-Karp cost: ' + rd
+          : rb === rd   ? 'Both algorithms agree: cost ' + rd
+                        : 'BUG: costs differ (' + rb + ' vs ' + rd + ')';
+  $('status').textContent = msg;
+}
+
+function draw(n, path) {
+  const cv = $('cv'), g = cv.getContext('2d');
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const fg = dark ? '#eee' : '#222';
+  g.clearRect(0, 0, cv.width, cv.height);
+  g.font = '14px system-ui';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+
+  const cx = 260, cy = 260, R = 200;
+  const pos = Array.from({ length: n }, (_, i) => {
+    const a = 2 * Math.PI * i / n - Math.PI / 2;
+    return [cx + R * Math.cos(a), cy + R * Math.sin(a)];
+  });
+
+  // all edges (light), with distances if the graph is small
+  g.lineWidth = 1; g.strokeStyle = 'rgba(128,128,128,0.35)';
+  for (let i = 0; i < n; i++)
+    for (let j = i + 1; j < n; j++) {
+      g.beginPath(); g.moveTo(...pos[i]); g.lineTo(...pos[j]); g.stroke();
+      if (n <= 6) {
+        g.fillStyle = fg;
+        g.fillText(getDist(i, j), (pos[i][0] * 0.65 + pos[j][0] * 0.35), (pos[i][1] * 0.65 + pos[j][1] * 0.35));
+      }
+    }
+
+  // optimal path (from brute force)
+  if (path) {
+    g.lineWidth = 4; g.strokeStyle = '#e03131';
+    g.beginPath(); g.moveTo(...pos[path[0]]);
+    for (let k = 1; k < n; k++) g.lineTo(...pos[path[k]]);
+    g.closePath(); g.stroke();
+  }
+
+  // cities
+  for (let i = 0; i < n; i++) {
+    g.beginPath(); g.arc(pos[i][0], pos[i][1], 16, 0, 2 * Math.PI);
+    g.fillStyle = i === 0 ? '#2f9e44' : '#4263eb'; g.fill();
+    g.fillStyle = '#fff';
+    g.fillText(String.fromCharCode(65 + i), pos[i][0], pos[i][1]);
+  }
+}
+</script>
+</body>
+</html>
